@@ -1,28 +1,25 @@
 *&---------------------------------------------------------------------*
 *& Report ZGEN_BQTR_CAMPOS_TECNICOS
 *&---------------------------------------------------------------------*
-*& Automatización post-configuración BigQuery Data Transfer (/GOOG/BQTR)
-*& Propósito:
-*&   1) Leer un Data Transfer ya creado en /GOOG/BQTR_SETTINGS
-*&      (tablas /GOOG/BQTR_MASTR, /GOOG/BQTR_TABLE y /GOOG/BQTR_FIELD)
-*&      detectando dinámicamente los nombres exactos de columna DDIC
-*&      para evitar errores de compilación entre versiones del SDK.
-*&   2) Copiar de forma masiva el nombre técnico "SAP Field Name" hacia
-*&      "Temp Field" y "Ext Field Name" (normalizado a minúsculas según
-*&      reglas de BigQuery: ej. DATE_FROM -> date_from, ADDRNUMBER ->
-*&      addrnumber, /CWM/MENGE -> cwm_menge, _DATAAGING -> _dataaging),
-*&      respetando intactos los campos extra (recordstamp / operation_flag)
-*&      y todos los tipos de datos BigQuery ya calculados por el SDK.
-*&   3) Modo Simulación ALV (por defecto) + Actualización individual
-*&      (doble clic sobre una tabla) o Masiva (~150+ tablas en segundos).
-*&   4) Opción adicional para generar filas en /GOOG/BQTR_FIELD desde
-*&      DDIC/CDS si alguna tabla de /GOOG/BQTR_TABLE aún tiene 0 campos
-*&      porque todavía no se ingresó a "Display Field" (@10@).
+*& Copiado Masivo Simple de Nombres Técnicos en /GOOG/BQTR_FIELD
+*&
+*& Flujo de trabajo seguro (2 pasos):
+*&   1) En /GOOG/BQTR_SETTINGS: crear el Data Transfer, abrir los campos
+*&      (@10@ Display Field) de cada tabla y guardar para que el propio
+*&      SDK de Google genere por defecto todas las filas y tipos de datos
+*&      nativos en "Ext Element" (External Data Element).
+*&   2) Ejecutar este programa: toma únicamente el valor de "SAP Field Name"
+*&      y lo copia (en minúsculas válidas de BigQuery) hacia la columna
+*&      de nombre destino en /GOOG/BQTR_FIELD ("External field name" /
+*&      "Temp Field"), SIN TOCAR JAMÁS "Ext Element", descripciones,
+*&      flags ni campos extra (recordstamp / operation_flag).
+*&      Además avisa en pantalla si alguna tabla aún tiene 0 filas porque
+*&      faltó abrirla con @10@ en /GOOG/BQTR_SETTINGS.
 *&---------------------------------------------------------------------*
 REPORT zgen_bqtr_campos_tecnicos.
 
 *----------------------------------------------------------------------*
-* Tipos globales y variable auxiliar para SELECT-OPTIONS
+* Tipos globales y estado para ALV
 *----------------------------------------------------------------------*
 TYPES:
   ty_dsrc_name TYPE c LENGTH 40,
@@ -45,9 +42,7 @@ TYPES:
     datasource  TYPE ty_dsrc_name,
     ext_table   TYPE ty_ext_tname,
     sap_field   TYPE c LENGTH 40,
-    is_key      TYPE c LENGTH 5,
-    sap_type    TYPE c LENGTH 12,
-    bq_type     TYPE c LENGTH 20,
+    ext_elem    TYPE c LENGTH 30,
     curr_tmpf   TYPE c LENGTH 60,
     curr_extf   TYPE c LENGTH 60,
     new_tech    TYPE c LENGTH 60,
@@ -63,47 +58,33 @@ TYPES:
   END OF ty_dsrc_info,
 
   BEGIN OF ty_schema_map,
-    tab_mastr      TYPE tabname,
-    tab_table      TYPE tabname,
-    tab_field      TYPE tabname,
+    tab_mastr   TYPE tabname,
+    tab_table   TYPE tabname,
+    tab_field   TYPE tabname,
     " Columnas detectadas en /GOOG/BQTR_MASTR
-    mst_trkey      TYPE fieldname,
-    mst_ckey       TYPE fieldname,
-    mst_dataset    TYPE fieldname,
+    mst_trkey   TYPE fieldname,
+    mst_ckey    TYPE fieldname,
+    mst_dataset TYPE fieldname,
     " Columnas detectadas en /GOOG/BQTR_TABLE
-    tbl_trkey      TYPE fieldname,
-    tbl_dsrc       TYPE fieldname,
-    tbl_exttab     TYPE fieldname,
+    tbl_trkey   TYPE fieldname,
+    tbl_dsrc    TYPE fieldname,
+    tbl_exttab  TYPE fieldname,
     " Columnas detectadas en /GOOG/BQTR_FIELD
-    fld_mandt      TYPE fieldname,
-    fld_trkey      TYPE fieldname,
-    fld_dsrc       TYPE fieldname,
-    fld_pos        TYPE fieldname,
-    fld_sapf       TYPE fieldname,
-    fld_keyflg     TYPE fieldname,
-    fld_saptype    TYPE fieldname,
-    fld_leng       TYPE fieldname,
-    fld_inttype    TYPE fieldname,
-    fld_bqtype     TYPE fieldname,
-    fld_tmpf       TYPE fieldname,
-    fld_extf       TYPE fieldname,
-    fld_desc       TYPE fieldname,
-    fld_actflg     TYPE fieldname,
-    fld_uname      TYPE fieldname,
-    fld_datum      TYPE fieldname,
-    fld_uzeit      TYPE fieldname,
+    fld_trkey   TYPE fieldname,
+    fld_dsrc    TYPE fieldname,
+    fld_sapf    TYPE fieldname,
+    fld_extelem TYPE fieldname, " Ext Element (SOLO LECTURA - jamás se modifica)
+    fld_tmpf    TYPE fieldname, " Temp Field (solo si existe físicamente en BD)
+    fld_extf    TYPE fieldname, " External field name (columna destino en BD)
+    fld_desc    TYPE fieldname, " Descripción (SOLO LECTURA)
+    fld_uname   TYPE fieldname,
+    fld_datum   TYPE fieldname,
+    fld_uzeit   TYPE fieldname,
   END OF ty_schema_map,
-
-  BEGIN OF ty_type_tpl,
-    datatype TYPE string,
-    inttype  TYPE string,
-    bq_type  TYPE string,
-  END OF ty_type_tpl,
 
   tt_summary   TYPE STANDARD TABLE OF ty_summary WITH DEFAULT KEY,
   tt_detail    TYPE STANDARD TABLE OF ty_detail WITH DEFAULT KEY,
-  tt_dsrc_info TYPE STANDARD TABLE OF ty_dsrc_info WITH DEFAULT KEY,
-  tt_type_tpl  TYPE STANDARD TABLE OF ty_type_tpl WITH DEFAULT KEY.
+  tt_dsrc_info TYPE STANDARD TABLE OF ty_dsrc_info WITH DEFAULT KEY.
 
 DATA: gv_sel_dsrc   TYPE ty_dsrc_name,
       gs_schema     TYPE ty_schema_map,
@@ -116,7 +97,7 @@ DATA: gv_sel_dsrc   TYPE ty_dsrc_name,
       go_salv       TYPE REF TO cl_salv_table.
 
 *----------------------------------------------------------------------*
-* Pantalla de Selección
+* Pantalla de Selección (sin requerir Text Elements en SE38)
 *----------------------------------------------------------------------*
 SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE txt_b1.
   SELECTION-SCREEN COMMENT /1(76) c_tip1.
@@ -128,26 +109,10 @@ SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE txt_b1.
 SELECTION-SCREEN END OF BLOCK b1.
 
 SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE txt_b2.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS: p_tmpf AS CHECKBOX DEFAULT 'X'.
-    SELECTION-SCREEN COMMENT 4(73) c_tmpf FOR FIELD p_tmpf.
-  SELECTION-SCREEN END OF LINE.
-
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS: p_extf AS CHECKBOX DEFAULT 'X'.
-    SELECTION-SCREEN COMMENT 4(73) c_extf FOR FIELD p_extf.
-  SELECTION-SCREEN END OF LINE.
-
+  SELECTION-SCREEN COMMENT /1(76) c_tip2.
   SELECTION-SCREEN BEGIN OF LINE.
     PARAMETERS: p_lower AS CHECKBOX DEFAULT 'X'.
     SELECTION-SCREEN COMMENT 4(73) c_lower FOR FIELD p_lower.
-  SELECTION-SCREEN END OF LINE.
-
-  SELECTION-SCREEN SKIP 1.
-
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS: p_gen AS CHECKBOX DEFAULT abap_false.
-    SELECTION-SCREEN COMMENT 4(73) c_gen FOR FIELD p_gen.
   SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b2.
 
@@ -198,7 +163,7 @@ SELECTION-SCREEN BEGIN OF BLOCK b5 WITH FRAME TITLE txt_b5.
 SELECTION-SCREEN END OF BLOCK b5.
 
 *----------------------------------------------------------------------*
-* Clase Principal de Sincronización de Nombres Técnicos BQTR
+* Clase Principal: Copia Pura de SAP Field Name -> Campo Destino BQ
 *----------------------------------------------------------------------*
 CLASS lcl_bqtr_sync DEFINITION FINAL.
   PUBLIC SECTION.
@@ -250,22 +215,13 @@ CLASS lcl_bqtr_sync DEFINITION FINAL.
         IMPORTING iv_sap_field   TYPE clike
         RETURNING VALUE(rv_tech) TYPE string,
 
+      is_sdk_extra_field
+        IMPORTING iv_sap_field    TYPE string
+                  iv_ext_field    TYPE string
+        RETURNING VALUE(rv_extra) TYPE abap_bool,
+
       load_transfer_data
         EXPORTING ev_error_msg TYPE string,
-
-      get_source_dfies
-        IMPORTING iv_dsrc         TYPE clike
-        RETURNING VALUE(rt_dfies) TYPE ddfields,
-
-      map_default_bq_type
-        IMPORTING iv_datatype      TYPE clike
-                  iv_inttype       TYPE clike
-                  it_tpl           TYPE tt_type_tpl
-        RETURNING VALUE(rv_bqtype) TYPE string,
-
-      generate_missing_fields_in_mem
-        IMPORTING it_missing_dsrc TYPE tt_dsrc_info
-        CHANGING  ct_fld_db       TYPE STANDARD TABLE,
 
       rebuild_alv_models,
 
@@ -273,7 +229,6 @@ CLASS lcl_bqtr_sync DEFINITION FINAL.
         IMPORTING iv_single_dsrc TYPE clike OPTIONAL
         EXPORTING ev_upd_rows    TYPE i
                   ev_upd_tabs    TYPE i
-                  ev_ins_rows    TYPE i
                   ev_error_msg   TYPE string,
 
       execute_mass_apply,
@@ -365,15 +320,13 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
     IF lt_en IS NOT INITIAL.
       rt_dfies = lt_en.
       LOOP AT rt_dfies ASSIGNING FIELD-SYMBOL(<fs_en>).
-        IF <fs_en>-fieldtext IS INITIAL.
-          READ TABLE lt_sy INTO DATA(ls_sy)
-            WITH KEY fieldname = <fs_en>-fieldname.
-          IF sy-subrc = 0.
+        READ TABLE lt_sy INTO DATA(ls_sy)
+          WITH KEY fieldname = <fs_en>-fieldname.
+        IF sy-subrc = 0.
+          IF <fs_en>-fieldtext IS INITIAL.
             <fs_en>-fieldtext = ls_sy-fieldtext.
-            <fs_en>-reptext   = ls_sy-reptext.
-            <fs_en>-scrtext_s = ls_sy-scrtext_s.
-            <fs_en>-scrtext_m = ls_sy-scrtext_m.
-            <fs_en>-scrtext_l = ls_sy-scrtext_l.
+          ELSEIF ls_sy-fieldtext IS NOT INITIAL AND <fs_en>-fieldtext <> ls_sy-fieldtext.
+            <fs_en>-fieldtext = |{ <fs_en>-fieldtext } / { ls_sy-fieldtext }|.
           ENDIF.
         ENDIF.
       ENDLOOP.
@@ -406,18 +359,8 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
     ENDIF.
 
     IF table_exists( es_schema-tab_field ) = abap_false.
-      SELECT SINGLE tabname
-        FROM dd02l
-        WHERE tabname  LIKE '/GOOG/BQTR%F%'
-          AND tabclass = 'TRANSP'
-          AND as4local = 'A'
-        INTO @DATA(lv_alt_fld).
-      IF sy-subrc = 0 AND lv_alt_fld IS NOT INITIAL.
-        es_schema-tab_field = lv_alt_fld.
-      ELSE.
-        ev_error_msg = |No existe la tabla de campos { es_schema-tab_field } en DD02L.|.
-        RETURN.
-      ENDIF.
+      ev_error_msg = |No existe la tabla de campos { es_schema-tab_field } en DD02L.|.
+      RETURN.
     ENDIF.
 
     " 1. Inspeccionar /GOOG/BQTR_MASTR (opcional, para ayuda F4)
@@ -470,15 +413,11 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " 3. Inspeccionar /GOOG/BQTR_FIELD
+    " 3. Inspeccionar /GOOG/BQTR_FIELD con separación estricta entre Ext Element y External Field Name
     DATA(lt_fld_df) = get_dfies_merged( es_schema-tab_field ).
 
-    " 3.a) Claves principales: MANDT, TR_KEY y DATASOURCE
-    LOOP AT lt_fld_df INTO DATA(ls_fdf).
-      IF ls_fdf-datatype = 'CLNT' AND es_schema-fld_mandt IS INITIAL.
-        es_schema-fld_mandt = ls_fdf-fieldname.
-        CONTINUE.
-      ENDIF.
+    " 3.a) Claves principales: TR_KEY y SAP TABLE / DATASOURCE
+    LOOP AT lt_fld_df INTO DATA(ls_fdf) WHERE datatype <> 'CLNT'.
       IF ls_fdf-fieldname = es_schema-tbl_trkey
          OR ( lv_tbl_trkey_roll IS NOT INITIAL
               AND ls_fdf-rollname = lv_tbl_trkey_roll
@@ -499,7 +438,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    " Respaldo por orden de claves si los nombres difieren entre tablas
     LOOP AT lt_fld_df INTO ls_fdf WHERE datatype <> 'CLNT' AND keyflag = 'X'.
       IF es_schema-fld_trkey IS INITIAL AND ls_fdf-fieldname <> es_schema-fld_dsrc.
         es_schema-fld_trkey = ls_fdf-fieldname.
@@ -508,27 +446,19 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    " 3.b) SAP Field Name (clave #3 o campo CHAR>=16 / STRING)
+    " 3.b) SAP Field Name (3ª clave primaria de /GOOG/BQTR_FIELD)
     LOOP AT lt_fld_df INTO ls_fdf
       WHERE datatype  <> 'CLNT'
         AND fieldname <> es_schema-fld_trkey
         AND fieldname <> es_schema-fld_dsrc.
-
-      IF ls_fdf-keyflag = 'X'
-         AND ( ls_fdf-inttype = 'N' OR ls_fdf-inttype = 'I' OR ls_fdf-fieldname CS 'POS' )
-         AND es_schema-fld_pos IS INITIAL.
-        es_schema-fld_pos = ls_fdf-fieldname.
-        CONTINUE.
-      ENDIF.
-
       IF ls_fdf-keyflag = 'X'
          AND ( ( ls_fdf-inttype = 'C' AND ls_fdf-leng >= 16 ) OR ls_fdf-inttype = 'g' )
          AND es_schema-fld_sapf IS INITIAL.
         es_schema-fld_sapf = ls_fdf-fieldname.
+        EXIT.
       ENDIF.
     ENDLOOP.
 
-    " Si SAP_FIELD no era clave primaria, buscar en columnas no clave
     IF es_schema-fld_sapf IS INITIAL.
       LOOP AT lt_fld_df INTO ls_fdf
         WHERE datatype  <> 'CLNT'
@@ -548,7 +478,8 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDLOOP.
     ENDIF.
 
-    " 3.c) Clasificar el resto de columnas no clave de /GOOG/BQTR_FIELD
+    " 3.c) Columnas no clave: aislar primero Ext Element (INTOCABLE), Descripción y Auditoría,
+    "      y luego identificar únicamente External Field Name (y Temp Field solo si existe físicamente)
     DATA lt_rem_char_cols TYPE STANDARD TABLE OF fieldname WITH DEFAULT KEY.
 
     LOOP AT lt_fld_df INTO ls_fdf
@@ -560,15 +491,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
       DATA(lv_ftxt) = meta_label_upper( ls_fdf ).
 
-      " Posición numérica (si existe como no-clave)
-      IF es_schema-fld_pos IS INITIAL
-         AND ( ls_fdf-inttype = 'N' OR ls_fdf-inttype = 'I' )
-         AND ( ls_fdf-fieldname CS 'POS' OR lv_ftxt CS 'POSITION' ).
-        es_schema-fld_pos = ls_fdf-fieldname.
-        CONTINUE.
-      ENDIF.
-
-      " Fecha y hora de modificación
+      " Auditoría fecha / hora / usuario y flags cortos CHAR(1..5)
       IF ls_fdf-datatype = 'DATS' AND es_schema-fld_datum IS INITIAL.
         es_schema-fld_datum = ls_fdf-fieldname.
         CONTINUE.
@@ -577,16 +500,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         es_schema-fld_uzeit = ls_fdf-fieldname.
         CONTINUE.
       ENDIF.
-
-      " Largo numérico (ej. LENG = 8, 10, 60)
-      IF ( ls_fdf-inttype = 'N' OR ls_fdf-inttype = 'I' )
-         AND es_schema-fld_leng IS INITIAL
-         AND ( ls_fdf-fieldname CS 'LEN' OR lv_ftxt CS 'LENGTH' OR lv_ftxt CS 'LENG' ).
-        es_schema-fld_leng = ls_fdf-fieldname.
-        CONTINUE.
-      ENDIF.
-
-      " Usuario de modificación (UNAME / CHAR 12)
       IF es_schema-fld_uname IS INITIAL
          AND ls_fdf-datatype = 'CHAR'
          AND ls_fdf-leng     = 12
@@ -599,43 +512,33 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
                OR ls_fdf-fieldname CS 'UNAM'
                OR ls_fdf-fieldname CS 'NAM'
                OR lv_ftxt CS 'CHANGED BY'
-               OR lv_ftxt CS 'CREATED BY'
-               OR lv_ftxt CS 'USER NAME' ).
+               OR lv_ftxt CS 'CREATED BY' ).
         es_schema-fld_uname = ls_fdf-fieldname.
         CONTINUE.
       ENDIF.
-
-      " Flags CHAR(1) e INTTYPE CHAR(1) y DATATYPE SAP CHAR(4)
-      IF ls_fdf-datatype = 'CHAR' AND ls_fdf-leng = 1.
-        IF es_schema-fld_inttype IS INITIAL
-           AND ( ls_fdf-rollname = 'INTTYPE' OR ls_fdf-fieldname CS 'INTTYPE' OR lv_ftxt CS 'INTERNAL TYPE' ).
-          es_schema-fld_inttype = ls_fdf-fieldname.
-        ELSEIF es_schema-fld_keyflg IS INITIAL
-               AND ( ls_fdf-fieldname CS 'KEY' OR lv_ftxt CS 'KEY' ).
-          es_schema-fld_keyflg = ls_fdf-fieldname.
-        ELSEIF es_schema-fld_actflg IS INITIAL
-               AND ( ls_fdf-fieldname CS 'ACT' OR ls_fdf-fieldname CS 'SEL' OR ls_fdf-fieldname CS 'TRFM' OR lv_ftxt CS 'ACTIVE' ).
-          es_schema-fld_actflg = ls_fdf-fieldname.
-        ENDIF.
+      IF ( ls_fdf-datatype = 'CHAR' AND ls_fdf-leng <= 5 )
+         OR ls_fdf-inttype = 'N'
+         OR ls_fdf-inttype = 'I'.
         CONTINUE.
       ENDIF.
 
-      IF ls_fdf-datatype = 'CHAR'
-         AND ls_fdf-leng <= 5
-         AND es_schema-fld_saptype IS INITIAL
-         AND ( ls_fdf-rollname = 'DATATYPE_D' OR ls_fdf-fieldname CS 'DATATYPE' OR ls_fdf-fieldname CS 'DTYPE' ).
-        es_schema-fld_saptype = ls_fdf-fieldname.
+      " PROTEGER Ext Element / External Data Element (SOLO LECTURA - JAMÁS MODIFICAR)
+      IF es_schema-fld_extelem IS INITIAL
+         AND ( ls_fdf-fieldname CS 'DTE'
+               OR ls_fdf-fieldname CS 'DTEL'
+               OR ls_fdf-fieldname CS 'ELEM'
+               OR ls_fdf-rollname  = 'ROLLNAME'
+               OR lv_ftxt CS 'EXT ELEMENT'
+               OR lv_ftxt CS 'EXT. ELEMENT'
+               OR lv_ftxt CS 'DATA ELEMENT'
+               OR lv_ftxt CS 'DATA TYPE'
+               OR lv_ftxt CS 'BQ TYPE' )
+         AND NOT ( lv_ftxt CS 'FIELD NAME' OR lv_ftxt CS 'FIELD DESCRIPTION' ).
+        es_schema-fld_extelem = ls_fdf-fieldname.
         CONTINUE.
       ENDIF.
 
-      " Ignorar íconos (@GO@, @10@, etc. CHAR 4 / ICON_D)
-      IF ls_fdf-rollname = 'ICON_D'
-         OR ls_fdf-domname = 'ICON'
-         OR ( ls_fdf-datatype = 'CHAR' AND ls_fdf-leng <= 5 ).
-        CONTINUE.
-      ENDIF.
-
-      " Descripción del campo (Fecha válido de..., Nº dirección, Calle...)
+      " Descripción del campo (SOLO LECTURA)
       IF es_schema-fld_desc IS INITIAL
          AND ( ( ls_fdf-inttype = 'C' AND ls_fdf-leng >= 25 ) OR ls_fdf-inttype = 'g' )
          AND ( ls_fdf-fieldname CS 'DESC'
@@ -649,49 +552,35 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         CONTINUE.
       ENDIF.
 
-      " Primero identificar Temp Field y Ext Field Name con criterios específicos de campo
-      IF ( ls_fdf-inttype = 'C' AND ls_fdf-leng >= 15 ) OR ls_fdf-inttype = 'g'.
-        IF es_schema-fld_tmpf IS INITIAL
-           AND ( ls_fdf-fieldname CS 'TEMP'
-                 OR ls_fdf-fieldname CS 'TMP'
-                 OR lv_ftxt CS 'TEMP FIELD'
-                 OR lv_ftxt CS 'TEMPORARY FIELD'
-                 OR lv_ftxt CS 'TEMP. FIELD' ).
-          es_schema-fld_tmpf = ls_fdf-fieldname.
-          CONTINUE.
-        ENDIF.
-
-        IF es_schema-fld_extf IS INITIAL
-           AND ( ls_fdf-fieldname = 'EXT_FIELD'
-                 OR ls_fdf-fieldname = 'EXT_FNAME'
-                 OR ls_fdf-fieldname = 'EXT_FIELDNAME'
-                 OR ls_fdf-fieldname = 'TARGET_FIELD'
-                 OR ( ls_fdf-fieldname CS 'EXT'
-                      AND ( ls_fdf-fieldname CS 'FIELD'
-                            OR ls_fdf-fieldname CS 'FLD'
-                            OR ls_fdf-fieldname CS 'NAM' ) )
-                 OR lv_ftxt CS 'EXTERNAL FIELD'
-                 OR lv_ftxt CS 'EXT FIELD'
-                 OR lv_ftxt CS 'EXT. FIELD'
-                 OR lv_ftxt CS 'TARGET FIELD' ).
-          es_schema-fld_extf = ls_fdf-fieldname.
-          CONTINUE.
-        ENDIF.
+      " Temp Field Name (solo si existe físicamente como columna en /GOOG/BQTR_FIELD)
+      IF es_schema-fld_tmpf IS INITIAL
+         AND ( ( ls_fdf-inttype = 'C' AND ls_fdf-leng >= 15 ) OR ls_fdf-inttype = 'g' )
+         AND ( ls_fdf-fieldname CS 'TEMP'
+               OR ls_fdf-fieldname CS 'TMP'
+               OR lv_ftxt CS 'TEMP FIELD'
+               OR lv_ftxt CS 'TEMPORARY FIELD'
+               OR lv_ftxt CS 'TEMP. FIELD' ).
+        es_schema-fld_tmpf = ls_fdf-fieldname.
+        CONTINUE.
       ENDIF.
 
-      " Tipo de dato externo BigQuery (DATE, STRING, INTEGER, NUMERIC...)
-      IF es_schema-fld_bqtype IS INITIAL
-         AND ( ( ls_fdf-inttype = 'C' AND ls_fdf-leng >= 6 AND ls_fdf-leng <= 45 ) OR ls_fdf-inttype = 'g' )
-         AND ( ls_fdf-fieldname CS 'DTE'
-               OR ls_fdf-fieldname CS 'DTEL'
-               OR ls_fdf-fieldname CS 'ELEM'
-               OR ls_fdf-fieldname CS 'BQ_TYPE'
-               OR ls_fdf-fieldname CS 'EXT_TYPE'
-               OR ls_fdf-fieldname CS 'EXT_DATA'
-               OR lv_ftxt CS 'DATA ELEMENT'
-               OR lv_ftxt CS 'DATA TYPE'
-               OR lv_ftxt CS 'BQ TYPE' ).
-        es_schema-fld_bqtype = ls_fdf-fieldname.
+      " External Field Name (donde /GOOG/R_BQTR_SETTINGS persiste Temp Field Name en BD)
+      IF es_schema-fld_extf IS INITIAL
+         AND ( ( ls_fdf-inttype = 'C' AND ls_fdf-leng >= 15 ) OR ls_fdf-inttype = 'g' )
+         AND ( ls_fdf-fieldname = 'EXT_FIELD'
+               OR ls_fdf-fieldname = 'EXT_FNAME'
+               OR ls_fdf-fieldname = 'EXT_FIELDNAME'
+               OR ls_fdf-fieldname = 'EXT_NAME'
+               OR ls_fdf-fieldname = 'TARGET_FIELD'
+               OR ( ls_fdf-fieldname CS 'EXT'
+                    AND ( ls_fdf-fieldname CS 'FIELD'
+                          OR ls_fdf-fieldname CS 'FLD'
+                          OR ls_fdf-fieldname CS 'NAM' ) )
+               OR lv_ftxt CS 'EXTERNAL FIELD'
+               OR lv_ftxt CS 'EXT FIELD'
+               OR lv_ftxt CS 'EXT. FIELD'
+               OR lv_ftxt CS 'TARGET FIELD' ).
+        es_schema-fld_extf = ls_fdf-fieldname.
         CONTINUE.
       ENDIF.
 
@@ -700,24 +589,29 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    " Respaldo posicional si alguna columna tenía nombre distinto al esperado
+    " Respaldo únicamente para External Field Name si tuviera otro nombre técnico (jamás para Temp Field ni Ext Element)
     IF es_schema-fld_extf IS INITIAL AND lines( lt_rem_char_cols ) >= 1.
       es_schema-fld_extf = lt_rem_char_cols[ 1 ].
-      DELETE lt_rem_char_cols INDEX 1.
     ENDIF.
-    IF es_schema-fld_tmpf IS INITIAL AND lines( lt_rem_char_cols ) >= 1.
-      es_schema-fld_tmpf = lt_rem_char_cols[ 1 ].
+
+    " Blindaje de seguridad: prohibir que fld_extf o fld_tmpf coincidan con Ext Element o Descripción
+    IF es_schema-fld_extf = es_schema-fld_extelem OR es_schema-fld_extf = es_schema-fld_desc.
+      CLEAR es_schema-fld_extf.
+    ENDIF.
+    IF es_schema-fld_tmpf = es_schema-fld_extelem
+       OR es_schema-fld_tmpf = es_schema-fld_desc
+       OR es_schema-fld_tmpf = es_schema-fld_extf.
+      CLEAR es_schema-fld_tmpf.
     ENDIF.
 
     IF es_schema-fld_sapf IS INITIAL
        OR ( es_schema-fld_tmpf IS INITIAL AND es_schema-fld_extf IS INITIAL ).
       ev_error_msg =
-        |No fue posible identificar SAP_FIELD o TEMP_FIELD/EXT_FIELD en { es_schema-tab_field }.|.
+        |No fue posible identificar de forma segura SAP Field Name y External/Temp Field Name en { es_schema-tab_field }.|.
     ENDIF.
   ENDMETHOD.
 
   METHOD f4_transfer_key.
-    " Se usan elementos de datos DDIC estándar para compatibilidad total con F4IF_INT_TABLE_VALUE_REQUEST
     TYPES:
       BEGIN OF ty_f4_tr,
         tr_key     TYPE dd02t-ddtext,
@@ -754,7 +648,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " Leer cabeceras de /GOOG/BQTR_MASTR si existe
     IF ls_sch-mst_trkey IS NOT INITIAL AND table_exists( ls_sch-tab_mastr ) = abap_true.
       CREATE DATA lr_mst TYPE STANDARD TABLE OF (ls_sch-tab_mastr).
       ASSIGN lr_mst->* TO <lt_mst>.
@@ -790,7 +683,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDLOOP.
     ENDIF.
 
-    " Contar tablas por Mass Transfer Key en /GOOG/BQTR_TABLE
     CREATE DATA lr_tbl TYPE STANDARD TABLE OF (ls_sch-tab_table).
     ASSIGN lr_tbl->* TO <lt_tbl>.
     SELECT * FROM (ls_sch-tab_table) INTO TABLE <lt_tbl>.
@@ -862,7 +754,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
     CREATE DATA lr_tbl TYPE STANDARD TABLE OF (gs_schema-tab_table).
     ASSIGN lr_tbl->* TO <lt_tbl>.
 
-    " 1) Intento exacto
     lv_where = |{ gs_schema-tbl_trkey } = { cl_abap_dyn_prg=>quote( lv_in ) }|.
     SELECT * FROM (gs_schema-tab_table) INTO TABLE <lt_tbl> UP TO 1 ROWS WHERE (lv_where).
     IF <lt_tbl> IS NOT INITIAL.
@@ -871,7 +762,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " 2) Intento en mayúsculas
     lv_where = |{ gs_schema-tbl_trkey } = { cl_abap_dyn_prg=>quote( lv_in_up ) }|.
     SELECT * FROM (gs_schema-tab_table) INTO TABLE <lt_tbl> UP TO 1 ROWS WHERE (lv_where).
     IF <lt_tbl> IS NOT INITIAL.
@@ -880,7 +770,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " 3) Búsqueda case-insensitive sobre las entradas de /GOOG/BQTR_TABLE
     SELECT * FROM (gs_schema-tab_table) INTO TABLE <lt_tbl>.
     LOOP AT <lt_tbl> ASSIGNING FIELD-SYMBOL(<ls_r>).
       UNASSIGN <lv_k>.
@@ -915,15 +804,12 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
     lv_raw = to_lower( lv_raw ).
 
-    " Si es un campo con namespace SAP (ej. /cwm/menge -> cwm_menge),
-    " quitamos la primera '/' y reemplazamos las demás por '_'.
-    " Si empieza originalmente con '_' (ej. _dataaging), se respeta '_dataaging'.
+    " Namespace SAP (/cwm/menge -> cwm_menge); si empieza con '_' (_dataaging) se conserva '_'
     IF lv_raw(1) = '/'.
       SHIFT lv_raw LEFT DELETING LEADING '/'.
     ENDIF.
     REPLACE ALL OCCURRENCES OF '/' IN lv_raw WITH '_'.
 
-    " Sanitizar carácter por carácter según reglas de columna BigQuery [a-z0-9_]
     lv_len = strlen( lv_raw ).
     lv_idx = 0.
     WHILE lv_idx < lv_len.
@@ -938,7 +824,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       lv_idx = lv_idx + 1.
     ENDWHILE.
 
-    " En BigQuery una columna no puede comenzar con dígito [0-9]
     IF lv_out IS NOT INITIAL AND lv_out(1) >= '0' AND lv_out(1) <= '9'.
       lv_out = '_' && lv_out.
     ENDIF.
@@ -946,321 +831,31 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
     rv_tech = lv_out.
   ENDMETHOD.
 
-  METHOD get_source_dfies.
-    DATA: lv_ddobj  TYPE ddobjname,
-          lo_type   TYPE REF TO cl_abap_typedescr,
-          lo_struct TYPE REF TO cl_abap_structdescr.
+  METHOD is_sdk_extra_field.
+    rv_extra = abap_false.
+    DATA(lv_low_sap) = to_lower( iv_sap_field ).
+    DATA(lv_low_ext) = to_lower( iv_ext_field ).
 
-    lv_ddobj = CONV ddobjname( to_upper( any_to_str( iv_dsrc ) ) ).
-    IF lv_ddobj IS INITIAL.
-      RETURN.
+    IF iv_sap_field IS INITIAL
+       OR lv_low_sap = 'recordstamp'
+       OR lv_low_sap = 'operation_flag'
+       OR lv_low_sap = 'is_deleted'
+       OR ( ( lv_low_ext = 'recordstamp' OR lv_low_ext = 'operation_flag' OR lv_low_ext = 'is_deleted' )
+            AND lv_low_sap = lv_low_ext ).
+      rv_extra = abap_true.
     ENDIF.
-
-    CALL FUNCTION 'DDIF_FIELDINFO_GET'
-      EXPORTING
-        tabname        = lv_ddobj
-        langu          = sy-langu
-      TABLES
-        dfies_tab      = rt_dfies
-      EXCEPTIONS
-        not_found      = 1
-        internal_error = 2
-        OTHERS         = 3.
-
-    IF rt_dfies IS INITIAL.
-      cl_abap_typedescr=>describe_by_name(
-        EXPORTING
-          p_name         = lv_ddobj
-        RECEIVING
-          p_descr_ref    = lo_type
-        EXCEPTIONS
-          type_not_found = 1
-          OTHERS         = 2 ).
-      IF sy-subrc = 0 AND lo_type IS BOUND AND lo_type->kind = cl_abap_typedescr=>kind_struct.
-        lo_struct ?= lo_type.
-        lo_struct->get_ddic_field_list(
-          EXPORTING
-            p_langu      = sy-langu
-          RECEIVING
-            p_field_list = rt_dfies
-          EXCEPTIONS
-            no_ddic_type = 1
-            not_found    = 2
-            OTHERS       = 3 ).
-      ENDIF.
-    ENDIF.
-
-    DELETE rt_dfies WHERE fieldname IS INITIAL OR fieldname(1) = '.'.
-    SORT rt_dfies BY position ASCENDING.
-  ENDMETHOD.
-
-  METHOD map_default_bq_type.
-    DATA(lv_dt) = to_upper( any_to_str( iv_datatype ) ).
-    DATA(lv_it) = to_upper( any_to_str( iv_inttype ) ).
-
-    READ TABLE it_tpl INTO DATA(ls_t1)
-      WITH KEY datatype = lv_dt inttype = lv_it.
-    IF sy-subrc = 0 AND ls_t1-bq_type IS NOT INITIAL.
-      rv_bqtype = ls_t1-bq_type.
-      RETURN.
-    ENDIF.
-
-    READ TABLE it_tpl INTO DATA(ls_t2)
-      WITH KEY datatype = lv_dt.
-    IF sy-subrc = 0 AND ls_t2-bq_type IS NOT INITIAL.
-      rv_bqtype = ls_t2-bq_type.
-      RETURN.
-    ENDIF.
-
-    CASE lv_dt.
-      WHEN 'DATS' OR 'DATN'.
-        rv_bqtype = 'DATE'.
-      WHEN 'TIMS' OR 'TIMN'.
-        rv_bqtype = 'TIME'.
-      WHEN 'UTCLONG'.
-        rv_bqtype = 'TIMESTAMP'.
-      WHEN 'INT1' OR 'INT2' OR 'INT4' OR 'INT8'.
-        rv_bqtype = 'INTEGER'.
-      WHEN 'DEC' OR 'CURR' OR 'QUAN' OR 'DECFLOAT16' OR 'DF16_DEC' OR 'DF34_DEC'.
-        rv_bqtype = 'NUMERIC'.
-      WHEN 'FLTP'.
-        rv_bqtype = 'FLOAT'.
-      WHEN OTHERS.
-        CASE lv_it.
-          WHEN 'I' OR 'B' OR 'S' OR '8'.
-            rv_bqtype = 'INTEGER'.
-          WHEN 'P' OR 'A' OR 'E'.
-            rv_bqtype = 'NUMERIC'.
-          WHEN 'F'.
-            rv_bqtype = 'FLOAT'.
-          WHEN 'D'.
-            rv_bqtype = 'DATE'.
-          WHEN 'T'.
-            rv_bqtype = 'TIME'.
-          WHEN OTHERS.
-            rv_bqtype = 'STRING'.
-        ENDCASE.
-    ENDCASE.
-  ENDMETHOD.
-
-  METHOD generate_missing_fields_in_mem.
-    DATA: lt_tpl         TYPE tt_type_tpl,
-          lr_extra_rows  TYPE REF TO data,
-          lr_new_row     TYPE REF TO data,
-          lv_ref_dsrc    TYPE string,
-          lv_act_default TYPE c LENGTH 1 VALUE 'X'.
-
-    FIELD-SYMBOLS: <lt_extras> TYPE STANDARD TABLE,
-                   <ls_new>    TYPE any,
-                   <lv_edsrc>  TYPE any,
-                   <lv_esapf>  TYPE any,
-                   <lv_edt>    TYPE any,
-                   <lv_eit>    TYPE any,
-                   <lv_ebq>    TYPE any,
-                   <lv_eact>   TYPE any,
-                   <lv_nmandt> TYPE any,
-                   <lv_ntr>    TYPE any,
-                   <lv_nds>    TYPE any,
-                   <lv_nsf>    TYPE any,
-                   <lv_npos>   TYPE any,
-                   <lv_nkf>    TYPE any,
-                   <lv_ndt>    TYPE any,
-                   <lv_nln>    TYPE any,
-                   <lv_nit>    TYPE any,
-                   <lv_nbq>    TYPE any,
-                   <lv_next>   TYPE any,
-                   <lv_ndsc>   TYPE any,
-                   <lv_nact>   TYPE any,
-                   <lv_xds>    TYPE any,
-                   <lv_xpos>   TYPE any.
-
-    IF it_missing_dsrc IS INITIAL.
-      RETURN.
-    ENDIF.
-
-    CREATE DATA lr_extra_rows TYPE STANDARD TABLE OF (gs_schema-tab_field).
-    ASSIGN lr_extra_rows->* TO <lt_extras>.
-
-    CREATE DATA lr_new_row TYPE (gs_schema-tab_field).
-    ASSIGN lr_new_row->* TO <ls_new>.
-
-    " Calibrar tipos BigQuery, flags y campos extra (recordstamp / operation_flag)
-    " tomando como referencia cualquier tabla ya generada en el mismo Data Transfer
-    LOOP AT ct_fld_db ASSIGNING FIELD-SYMBOL(<ls_existing>).
-      UNASSIGN: <lv_edsrc>, <lv_esapf>.
-      ASSIGN COMPONENT gs_schema-fld_dsrc OF STRUCTURE <ls_existing> TO <lv_edsrc>.
-      ASSIGN COMPONENT gs_schema-fld_sapf OF STRUCTURE <ls_existing> TO <lv_esapf>.
-      IF <lv_edsrc> IS NOT ASSIGNED OR <lv_esapf> IS NOT ASSIGNED.
-        CONTINUE.
-      ENDIF.
-
-      DATA(lv_cur_dsrc) = any_to_str( <lv_edsrc> ).
-      DATA(lv_cur_sapf) = any_to_str( <lv_esapf> ).
-      IF lv_ref_dsrc IS INITIAL AND lv_cur_dsrc IS NOT INITIAL.
-        lv_ref_dsrc = lv_cur_dsrc.
-      ENDIF.
-
-      IF gs_schema-fld_saptype IS NOT INITIAL AND gs_schema-fld_bqtype IS NOT INITIAL.
-        UNASSIGN: <lv_edt>, <lv_eit>, <lv_ebq>.
-        ASSIGN COMPONENT gs_schema-fld_saptype OF STRUCTURE <ls_existing> TO <lv_edt>.
-        ASSIGN COMPONENT gs_schema-fld_bqtype  OF STRUCTURE <ls_existing> TO <lv_ebq>.
-        IF gs_schema-fld_inttype IS NOT INITIAL.
-          ASSIGN COMPONENT gs_schema-fld_inttype OF STRUCTURE <ls_existing> TO <lv_eit>.
-        ENDIF.
-        IF <lv_edt> IS ASSIGNED AND <lv_ebq> IS ASSIGNED.
-          DATA(lv_t_dt) = to_upper( any_to_str( <lv_edt> ) ).
-          DATA(lv_t_bq) = any_to_str( <lv_ebq> ).
-          DATA(lv_t_it) = COND string(
-            WHEN <lv_eit> IS ASSIGNED THEN to_upper( any_to_str( <lv_eit> ) ) ELSE '' ).
-          IF lv_t_dt IS NOT INITIAL AND lv_t_bq IS NOT INITIAL.
-            READ TABLE lt_tpl TRANSPORTING NO FIELDS
-              WITH KEY datatype = lv_t_dt inttype = lv_t_it.
-            IF sy-subrc <> 0.
-              APPEND VALUE ty_type_tpl( datatype = lv_t_dt
-                                        inttype  = lv_t_it
-                                        bq_type  = lv_t_bq ) TO lt_tpl.
-            ENDIF.
-          ENDIF.
-        ENDIF.
-      ENDIF.
-
-      IF gs_schema-fld_actflg IS NOT INITIAL.
-        UNASSIGN <lv_eact>.
-        ASSIGN COMPONENT gs_schema-fld_actflg OF STRUCTURE <ls_existing> TO <lv_eact>.
-        IF sy-subrc = 0 AND <lv_eact> IS ASSIGNED AND <lv_eact> IS NOT INITIAL.
-          lv_act_default = <lv_eact>.
-        ENDIF.
-      ENDIF.
-
-      " Capturar campos extra (ej. recordstamp / operation_flag) de la 1ª tabla de referencia
-      IF lv_cur_dsrc = lv_ref_dsrc.
-        DATA(lv_low_sapf) = to_lower( lv_cur_sapf ).
-        IF lv_cur_sapf IS INITIAL
-           OR lv_low_sapf = 'recordstamp'
-           OR lv_low_sapf = 'operation_flag'
-           OR lv_low_sapf = 'is_deleted'.
-          APPEND <ls_existing> TO <lt_extras>.
-        ENDIF.
-      ENDIF.
-    ENDLOOP.
-
-    " Generar filas en memoria para cada Datasource sin campos
-    LOOP AT it_missing_dsrc INTO DATA(ls_miss).
-      DATA(lt_src_df) = get_source_dfies( ls_miss-datasource ).
-      IF lt_src_df IS INITIAL.
-        CONTINUE.
-      ENDIF.
-
-      DATA(lv_pos_num) = 0.
-      LOOP AT lt_src_df INTO DATA(ls_sdf).
-        CLEAR <ls_new>.
-        lv_pos_num = lv_pos_num + 1.
-
-        IF gs_schema-fld_mandt IS NOT INITIAL.
-          UNASSIGN <lv_nmandt>.
-          ASSIGN COMPONENT gs_schema-fld_mandt OF STRUCTURE <ls_new> TO <lv_nmandt>.
-          IF <lv_nmandt> IS ASSIGNED. <lv_nmandt> = sy-mandt. ENDIF.
-        ENDIF.
-
-        UNASSIGN: <lv_ntr>, <lv_nds>, <lv_nsf>.
-        ASSIGN COMPONENT gs_schema-fld_trkey OF STRUCTURE <ls_new> TO <lv_ntr>.
-        ASSIGN COMPONENT gs_schema-fld_dsrc  OF STRUCTURE <ls_new> TO <lv_nds>.
-        ASSIGN COMPONENT gs_schema-fld_sapf  OF STRUCTURE <ls_new> TO <lv_nsf>.
-        IF <lv_ntr> IS ASSIGNED. <lv_ntr> = gv_real_trkey. ENDIF.
-        IF <lv_nds> IS ASSIGNED. <lv_nds> = ls_miss-datasource. ENDIF.
-        IF <lv_nsf> IS ASSIGNED. <lv_nsf> = ls_sdf-fieldname. ENDIF.
-
-        IF gs_schema-fld_pos IS NOT INITIAL.
-          UNASSIGN <lv_npos>.
-          ASSIGN COMPONENT gs_schema-fld_pos OF STRUCTURE <ls_new> TO <lv_npos>.
-          IF <lv_npos> IS ASSIGNED. <lv_npos> = lv_pos_num. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_keyflg IS NOT INITIAL.
-          UNASSIGN <lv_nkf>.
-          ASSIGN COMPONENT gs_schema-fld_keyflg OF STRUCTURE <ls_new> TO <lv_nkf>.
-          IF <lv_nkf> IS ASSIGNED. <lv_nkf> = ls_sdf-keyflag. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_saptype IS NOT INITIAL.
-          UNASSIGN <lv_ndt>.
-          ASSIGN COMPONENT gs_schema-fld_saptype OF STRUCTURE <ls_new> TO <lv_ndt>.
-          IF <lv_ndt> IS ASSIGNED. <lv_ndt> = ls_sdf-datatype. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_leng IS NOT INITIAL.
-          UNASSIGN <lv_nln>.
-          ASSIGN COMPONENT gs_schema-fld_leng OF STRUCTURE <ls_new> TO <lv_nln>.
-          IF <lv_nln> IS ASSIGNED. <lv_nln> = ls_sdf-leng. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_inttype IS NOT INITIAL.
-          UNASSIGN <lv_nit>.
-          ASSIGN COMPONENT gs_schema-fld_inttype OF STRUCTURE <ls_new> TO <lv_nit>.
-          IF <lv_nit> IS ASSIGNED. <lv_nit> = ls_sdf-inttype. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_bqtype IS NOT INITIAL.
-          UNASSIGN <lv_nbq>.
-          ASSIGN COMPONENT gs_schema-fld_bqtype OF STRUCTURE <ls_new> TO <lv_nbq>.
-          IF <lv_nbq> IS ASSIGNED.
-            <lv_nbq> = map_default_bq_type( iv_datatype = ls_sdf-datatype
-                                            iv_inttype  = ls_sdf-inttype
-                                            it_tpl      = lt_tpl ).
-          ENDIF.
-        ENDIF.
-
-        " Marca temporal corta '(NUEVO)' para identificar inserción pendiente en simulación
-        IF gs_schema-fld_extf IS NOT INITIAL.
-          UNASSIGN <lv_next>.
-          ASSIGN COMPONENT gs_schema-fld_extf OF STRUCTURE <ls_new> TO <lv_next>.
-          IF <lv_next> IS ASSIGNED. <lv_next> = '(NUEVO)'. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_desc IS NOT INITIAL.
-          UNASSIGN <lv_ndsc>.
-          ASSIGN COMPONENT gs_schema-fld_desc OF STRUCTURE <ls_new> TO <lv_ndsc>.
-          IF <lv_ndsc> IS ASSIGNED. <lv_ndsc> = ls_sdf-fieldtext. ENDIF.
-        ENDIF.
-
-        IF gs_schema-fld_actflg IS NOT INITIAL.
-          UNASSIGN <lv_nact>.
-          ASSIGN COMPONENT gs_schema-fld_actflg OF STRUCTURE <ls_new> TO <lv_nact>.
-          IF <lv_nact> IS ASSIGNED. <lv_nact> = lv_act_default. ENDIF.
-        ENDIF.
-
-        APPEND <ls_new> TO ct_fld_db.
-      ENDLOOP.
-
-      " Replicar también filas extra (recordstamp / operation_flag) si existían en la plantilla
-      LOOP AT <lt_extras> ASSIGNING FIELD-SYMBOL(<ls_ext_tpl>).
-        <ls_new> = <ls_ext_tpl>.
-        lv_pos_num = lv_pos_num + 1.
-        UNASSIGN <lv_xds>.
-        ASSIGN COMPONENT gs_schema-fld_dsrc OF STRUCTURE <ls_new> TO <lv_xds>.
-        IF <lv_xds> IS ASSIGNED. <lv_xds> = ls_miss-datasource. ENDIF.
-        IF gs_schema-fld_pos IS NOT INITIAL.
-          UNASSIGN <lv_xpos>.
-          ASSIGN COMPONENT gs_schema-fld_pos OF STRUCTURE <ls_new> TO <lv_xpos>.
-          IF <lv_xpos> IS ASSIGNED. <lv_xpos> = lv_pos_num. ENDIF.
-        ENDIF.
-        APPEND <ls_new> TO ct_fld_db.
-      ENDLOOP.
-    ENDLOOP.
   ENDMETHOD.
 
   METHOD load_transfer_data.
     DATA: lr_tbl_db   TYPE REF TO data,
           lv_where_tb TYPE string,
           lv_where_fl TYPE string,
-          lt_missing  TYPE tt_dsrc_info,
           lv_found    TYPE abap_bool.
 
     FIELD-SYMBOLS: <lt_tbl_db> TYPE STANDARD TABLE,
                    <lt_fld_db> TYPE STANDARD TABLE,
                    <lv_ds>     TYPE any,
-                   <lv_et>     TYPE any,
-                   <lv_fd>     TYPE any.
+                   <lv_et>     TYPE any.
 
     CLEAR: ev_error_msg, gt_dsrc_list, gt_summary, gt_detail, gt_detail_vw.
 
@@ -1275,7 +870,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " 1. Leer todas las tablas configuradas para este Data Transfer en /GOOG/BQTR_TABLE
+    " 1. Leer tablas configuradas en /GOOG/BQTR_TABLE
     CREATE DATA lr_tbl_db TYPE STANDARD TABLE OF (gs_schema-tab_table).
     ASSIGN lr_tbl_db->* TO <lt_tbl_db>.
 
@@ -1322,40 +917,14 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " 2. Leer todos los registros de /GOOG/BQTR_FIELD para este Data Transfer
+    " 2. Leer únicamente las filas YA generadas por /GOOG/BQTR_SETTINGS en /GOOG/BQTR_FIELD
     CREATE DATA gr_fld_db_all TYPE STANDARD TABLE OF (gs_schema-tab_field).
     ASSIGN gr_fld_db_all->* TO <lt_fld_db>.
 
     lv_where_fl = |{ gs_schema-fld_trkey } = { cl_abap_dyn_prg=>quote( gv_real_trkey ) }|.
     SELECT * FROM (gs_schema-tab_field) INTO TABLE <lt_fld_db> WHERE (lv_where_fl).
 
-    " 3. Si el usuario marcó P_GEN, detectar tablas con 0 filas en /GOOG/BQTR_FIELD
-    IF p_gen = abap_true.
-      LOOP AT gt_dsrc_list INTO DATA(ls_ds_chk).
-        DATA(lv_has_any) = abap_false.
-        LOOP AT <lt_fld_db> ASSIGNING FIELD-SYMBOL(<ls_fchk>).
-          UNASSIGN <lv_fd>.
-          ASSIGN COMPONENT gs_schema-fld_dsrc OF STRUCTURE <ls_fchk> TO <lv_fd>.
-          IF sy-subrc = 0 AND <lv_fd> IS ASSIGNED.
-            IF to_upper( any_to_str( <lv_fd> ) ) = to_upper( any_to_str( ls_ds_chk-datasource ) ).
-              lv_has_any = abap_true.
-              EXIT.
-            ENDIF.
-          ENDIF.
-        ENDLOOP.
-        IF lv_has_any = abap_false.
-          APPEND ls_ds_chk TO lt_missing.
-        ENDIF.
-      ENDLOOP.
-
-      IF lt_missing IS NOT INITIAL.
-        generate_missing_fields_in_mem(
-          EXPORTING it_missing_dsrc = lt_missing
-          CHANGING  ct_fld_db       = <lt_fld_db> ).
-      ENDIF.
-    ENDIF.
-
-    " 4. Construir modelos de Resumen y Detalle ALV
+    " 3. Construir modelos de Resumen y Detalle ALV
     rebuild_alv_models( ).
   ENDMETHOD.
 
@@ -1366,14 +935,13 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         tech_nam TYPE string,
       END OF ty_used_name.
 
-    DATA: lt_used TYPE HASHED TABLE OF ty_used_name WITH UNIQUE KEY dsrc_up tech_nam.
+    DATA: lt_used TYPE HASHED TABLE OF ty_used_name WITH UNIQUE KEY dsrc_up tech_nam,
+          lv_rawc TYPE c LENGTH 60.
 
     FIELD-SYMBOLS: <lt_fld_db> TYPE STANDARD TABLE,
                    <lv_dsrc>   TYPE any,
                    <lv_sapf>   TYPE any,
-                   <lv_kf>     TYPE any,
-                   <lv_st>     TYPE any,
-                   <lv_bt>     TYPE any,
+                   <lv_ee>     TYPE any,
                    <lv_dc>     TYPE any,
                    <lv_tf>     TYPE any,
                    <lv_ef>     TYPE any.
@@ -1393,7 +961,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       DATA(lv_dsrc_str) = any_to_str( <lv_dsrc> ).
       DATA(lv_dsrc_up)  = to_upper( lv_dsrc_str ).
 
-      " Verificar que pertenezca a nuestra lista filtrada de /GOOG/BQTR_TABLE
       DATA(lv_ext_tab)  = VALUE ty_ext_tname( ).
       DATA(lv_dsrc_key) = VALUE ty_dsrc_name( ).
       DATA(lv_in_list)  = abap_false.
@@ -1421,33 +988,17 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         WHEN <lv_sapf> IS ASSIGNED THEN any_to_str( <lv_sapf> ) ELSE '' ).
       ls_det-sap_field = lv_sapf_str.
 
-      " Metadatos informativos (Clave, Tipo SAP, Tipo BQ, Descripción)
-      IF gs_schema-fld_keyflg IS NOT INITIAL.
-        UNASSIGN <lv_kf>.
-        ASSIGN COMPONENT gs_schema-fld_keyflg OF STRUCTURE <ls_f> TO <lv_kf>.
-        IF <lv_kf> IS ASSIGNED
-           AND any_to_str( <lv_kf> ) IS NOT INITIAL
-           AND any_to_str( <lv_kf> ) <> '0'.
-          ls_det-is_key = 'SI'.
+      " Ext Element (SOLO LECTURA informativa, jamás se toca)
+      IF gs_schema-fld_extelem IS NOT INITIAL.
+        UNASSIGN <lv_ee>.
+        ASSIGN COMPONENT gs_schema-fld_extelem OF STRUCTURE <ls_f> TO <lv_ee>.
+        IF <lv_ee> IS ASSIGNED.
+          WRITE <lv_ee> TO lv_rawc.
+          ls_det-ext_elem = any_to_str( lv_rawc ).
         ENDIF.
       ENDIF.
 
-      IF gs_schema-fld_saptype IS NOT INITIAL.
-        UNASSIGN <lv_st>.
-        ASSIGN COMPONENT gs_schema-fld_saptype OF STRUCTURE <ls_f> TO <lv_st>.
-        IF <lv_st> IS ASSIGNED.
-          ls_det-sap_type = any_to_str( <lv_st> ).
-        ENDIF.
-      ENDIF.
-
-      IF gs_schema-fld_bqtype IS NOT INITIAL.
-        UNASSIGN <lv_bt>.
-        ASSIGN COMPONENT gs_schema-fld_bqtype OF STRUCTURE <ls_f> TO <lv_bt>.
-        IF <lv_bt> IS ASSIGNED.
-          ls_det-bq_type = any_to_str( <lv_bt> ).
-        ENDIF.
-      ENDIF.
-
+      " Descripción (SOLO LECTURA informativa)
       IF gs_schema-fld_desc IS NOT INITIAL.
         UNASSIGN <lv_dc>.
         ASSIGN COMPONENT gs_schema-fld_desc OF STRUCTURE <ls_f> TO <lv_dc>.
@@ -1456,7 +1007,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         ENDIF.
       ENDIF.
 
-      " Valores actuales en Temp Field y Ext Field
+      " Valores actuales en Temp Field (si existe en BD) y External Field Name
       DATA(lv_cur_tmp) = VALUE string( ).
       DATA(lv_cur_ext) = VALUE string( ).
 
@@ -1479,25 +1030,22 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ls_det-curr_tmpf = lv_cur_tmp.
       ls_det-curr_extf = lv_cur_ext.
 
-      " ¿Es un campo extra del SDK sin SAP_FIELD (ej. recordstamp / operation_flag)?
-      DATA(lv_low_sap) = to_lower( lv_sapf_str ).
-      DATA(lv_low_ext) = to_lower( lv_cur_ext ).
-      IF lv_sapf_str IS INITIAL
-         OR ( ( lv_low_ext = 'recordstamp' OR lv_low_ext = 'operation_flag' )
-              AND lv_low_sap = lv_low_ext ).
+      " Campos extra del SDK (recordstamp / operation_flag): se dejan 100% intactos
+      IF is_sdk_extra_field( iv_sap_field = lv_sapf_str
+                             iv_ext_field = lv_cur_ext ) = abap_true.
         ls_det-new_tech = COND string( WHEN lv_cur_ext IS NOT INITIAL THEN lv_cur_ext ELSE lv_cur_tmp ).
         ls_det-estado   = 'CAMPO EXTRA (OK)'.
-        ls_det-nota     = 'Campo técnico de control BigQuery Toolkit (se respeta intacto)'.
+        ls_det-nota     = 'Campo de control del SDK (se respeta intacto)'.
         add_cell_color( EXPORTING iv_fname = 'ESTADO' iv_col = 5 iv_int = 0
                         CHANGING  ct_color = ls_det-t_color ).
         APPEND ls_det TO gt_detail.
         CONTINUE.
       ENDIF.
 
-      " Calcular el nombre técnico destino para BigQuery
+      " Calcular el nombre técnico desde SAP Field Name
       DATA(lv_new_tech) = format_tech_name( lv_sapf_str ).
 
-      " Evitar colisión de nombres duplicados dentro de la misma tabla
+      " Evitar colisión si dos nombres técnicos colapsaran igual en la misma tabla
       DATA(lv_base_tech) = lv_new_tech.
       DATA(lv_dup_idx)   = 1.
       WHILE line_exists( lt_used[ dsrc_up = lv_dsrc_up tech_nam = lv_new_tech ] ).
@@ -1508,32 +1056,28 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
       ls_det-new_tech = lv_new_tech.
 
-      " Determinar si requiere actualización
       DATA(lv_need_upd) = abap_false.
-      IF lv_cur_ext = '(NUEVO)'.
+      IF gs_schema-fld_tmpf IS NOT INITIAL AND lv_cur_tmp <> lv_new_tech.
         lv_need_upd = abap_true.
       ENDIF.
-      IF p_tmpf = abap_true AND gs_schema-fld_tmpf IS NOT INITIAL AND lv_cur_tmp <> lv_new_tech.
-        lv_need_upd = abap_true.
-      ENDIF.
-      IF p_extf = abap_true AND gs_schema-fld_extf IS NOT INITIAL AND lv_cur_ext <> lv_new_tech.
+      IF gs_schema-fld_extf IS NOT INITIAL AND lv_cur_ext <> lv_new_tech.
         lv_need_upd = abap_true.
       ENDIF.
 
       IF lv_need_upd = abap_true.
-        ls_det-estado = 'PENDIENTE ACTUALIZAR'.
+        ls_det-estado = 'PENDIENTE COPIAR'.
         DATA(lv_old_ref) = COND string(
           WHEN lv_cur_ext IS NOT INITIAL THEN lv_cur_ext
           WHEN lv_cur_tmp IS NOT INITIAL THEN lv_cur_tmp
           ELSE '(vacío)' ).
-        ls_det-nota = |Cambiará: { lv_old_ref } -> { lv_new_tech }|.
+        ls_det-nota = |Copiará SAP Field: { lv_old_ref } -> { lv_new_tech }|.
         add_cell_color( EXPORTING iv_fname = 'ESTADO'   iv_col = 3 iv_int = 1
                         CHANGING  ct_color = ls_det-t_color ).
         add_cell_color( EXPORTING iv_fname = 'NEW_TECH' iv_col = 5 iv_int = 0
                         CHANGING  ct_color = ls_det-t_color ).
       ELSE.
         ls_det-estado = 'YA TÉCNICO (OK)'.
-        ls_det-nota   = 'Ya tiene el nombre técnico asignado'.
+        ls_det-nota   = 'Ya tiene copiado el SAP Field Name técnico'.
         add_cell_color( EXPORTING iv_fname = 'ESTADO' iv_col = 5 iv_int = 0
                         CHANGING  ct_color = ls_det-t_color ).
       ENDIF.
@@ -1541,7 +1085,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       APPEND ls_det TO gt_detail.
     ENDLOOP.
 
-    " Construir Vista Resumen (1 fila por cada Datasource de /GOOG/BQTR_TABLE)
+    " Construir Vista Resumen (1 fila por cada tabla de /GOOG/BQTR_TABLE)
     LOOP AT gt_dsrc_list INTO DATA(ls_dsrc).
       DATA(ls_sum) = VALUE ty_summary(
         datasource = ls_dsrc-datasource
@@ -1555,7 +1099,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         ls_sum-total_flds = ls_sum-total_flds + 1.
         IF ls_d-estado = 'CAMPO EXTRA (OK)'.
           ls_sum-extra_flds = ls_sum-extra_flds + 1.
-        ELSEIF ls_d-estado = 'PENDIENTE ACTUALIZAR'.
+        ELSEIF ls_d-estado = 'PENDIENTE COPIAR'.
           ls_sum-pend_flds = ls_sum-pend_flds + 1.
           IF lv_smp_cnt < 3.
             lv_smp_cnt = lv_smp_cnt + 1.
@@ -1563,8 +1107,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
               WHEN ls_d-curr_extf IS NOT INITIAL THEN any_to_str( ls_d-curr_extf )
               WHEN ls_d-curr_tmpf IS NOT INITIAL THEN any_to_str( ls_d-curr_tmpf )
               ELSE '""' ).
-            DATA(lv_nt)   = any_to_str( ls_d-new_tech ).
-            DATA(lv_pair) = |{ lv_prev }->{ lv_nt }|.
+            DATA(lv_pair) = |{ lv_prev }->{ any_to_str( ls_d-new_tech ) }|.
             lv_samples = COND string(
               WHEN lv_samples IS INITIAL THEN lv_pair
               ELSE |{ lv_samples }, { lv_pair }| ).
@@ -1575,19 +1118,19 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDLOOP.
 
       IF ls_sum-total_flds = 0.
-        ls_sum-estado      = 'SIN CAMPOS (0 FILAS)'.
-        ls_sum-ejemplo_chg = 'No existen filas en /GOOG/BQTR_FIELD para esta vista'.
-        ls_sum-accion      = 'Abra Display Field (@10@) o marque "Generar filas de CDS"'.
+        ls_sum-estado      = 'FALTA ABRIR @10@'.
+        ls_sum-ejemplo_chg = 'Aún sin campos generados en /GOOG/BQTR_FIELD'.
+        ls_sum-accion      = 'Abra @10@ Display Field y guarde en /GOOG/BQTR_SETTINGS primero'.
         add_cell_color( EXPORTING iv_fname = 'ESTADO' iv_col = 7 iv_int = 1
                         CHANGING  ct_color = ls_sum-t_color ).
         add_cell_color( EXPORTING iv_fname = 'ACCION' iv_col = 7 iv_int = 0
                         CHANGING  ct_color = ls_sum-t_color ).
       ELSEIF ls_sum-pend_flds > 0.
-        ls_sum-estado      = 'PENDIENTE ACTUALIZAR'.
+        ls_sum-estado      = 'PENDIENTE COPIAR'.
         ls_sum-ejemplo_chg = lv_samples.
         DATA(lv_ds_lbl)    = any_to_str( ls_dsrc-datasource ).
         ls_sum-accion      =
-          |Doble clic aquí para actualizar solo { lv_ds_lbl } ({ ls_sum-pend_flds } cols)|.
+          |Doble clic aquí para copiar nombres en { lv_ds_lbl } ({ ls_sum-pend_flds } cols)|.
         add_cell_color( EXPORTING iv_fname = 'ESTADO'    iv_col = 3 iv_int = 1
                         CHANGING  ct_color = ls_sum-t_color ).
         add_cell_color( EXPORTING iv_fname = 'PEND_FLDS' iv_col = 3 iv_int = 0
@@ -1607,10 +1150,9 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       APPEND ls_sum TO gt_summary.
     ENDLOOP.
 
-    " Filtrar vista detallada si el usuario pidió ver solo pendientes
     IF p_onlyc = abap_true.
       LOOP AT gt_detail INTO DATA(ls_only)
-        WHERE estado = 'PENDIENTE ACTUALIZAR'.
+        WHERE estado = 'PENDIENTE COPIAR'.
         APPEND ls_only TO gt_detail_vw.
       ENDLOOP.
     ELSE.
@@ -1644,14 +1186,9 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
                    <lv_dt>     TYPE any,
                    <lv_uz>     TYPE any.
 
-    CLEAR: ev_upd_rows, ev_upd_tabs, ev_ins_rows, ev_error_msg.
+    CLEAR: ev_upd_rows, ev_upd_tabs, ev_error_msg.
     IF gr_fld_db_all IS NOT BOUND.
       ev_error_msg = 'No hay datos cargados en memoria.'.
-      RETURN.
-    ENDIF.
-
-    IF p_tmpf = abap_false AND p_extf = abap_false.
-      ev_error_msg = 'Debe marcar al menos "Actualizar Temp Field" o "Actualizar Ext Field".'.
       RETURN.
     ENDIF.
 
@@ -1661,7 +1198,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
     CREATE DATA lr_upd_tab TYPE STANDARD TABLE OF (gs_schema-tab_field).
     ASSIGN lr_upd_tab->* TO <lt_upd_db>.
 
-    " Bloquear tabla /GOOG/BQTR_FIELD para evitar colisión si /GOOG/BQTR_SETTINGS sigue abierta
     lv_lock_tab = gs_schema-tab_field.
     CALL FUNCTION 'ENQUEUE_E_TABLE'
       EXPORTING
@@ -1688,12 +1224,10 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       DATA(lv_dsrc_str) = any_to_str( <lv_dsrc> ).
       DATA(lv_dsrc_up)  = to_upper( lv_dsrc_str ).
 
-      " Si es ejecución individual por doble clic, procesar solo esa tabla
       IF lv_filt_up IS NOT INITIAL AND lv_dsrc_up <> lv_filt_up.
         CONTINUE.
       ENDIF.
 
-      " Validar que pertenezca al filtro S_DSRC activo
       DATA(lv_in_scope) = abap_false.
       LOOP AT gt_dsrc_list INTO DATA(ls_dl).
         IF to_upper( any_to_str( ls_dl-datasource ) ) = lv_dsrc_up.
@@ -1728,15 +1262,9 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         ENDIF.
       ENDIF.
 
-      " Si es una fila extra recién generada por P_GEN (recordstamp/operation_flag), persistirla
-      DATA(lv_low_sap) = to_lower( lv_sapf_str ).
-      DATA(lv_low_ext) = to_lower( lv_cur_ext ).
-      IF lv_sapf_str IS INITIAL
-         OR ( ( lv_low_ext = 'recordstamp' OR lv_low_ext = 'operation_flag' )
-              AND lv_low_sap = lv_low_ext ).
-        IF p_gen = abap_true.
-          APPEND <ls_db> TO <lt_upd_db>.
-        ENDIF.
+      " No tocar jamás campos extra del SDK (recordstamp / operation_flag)
+      IF is_sdk_extra_field( iv_sap_field = lv_sapf_str
+                             iv_ext_field = lv_cur_ext ) = abap_true.
         CONTINUE.
       ENDIF.
 
@@ -1749,18 +1277,16 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDWHILE.
       INSERT VALUE ty_used_name( dsrc_up = lv_dsrc_up tech_nam = lv_new_tech ) INTO TABLE lt_used.
 
-      DATA(lv_chg)     = abap_false.
-      DATA(lv_was_gen) = xsdbool( lv_cur_ext = '(NUEVO)' ).
+      " ÚNICA MODIFICACIÓN: copiar el nombre técnico a Temp Field (si existe en BD) y External Field Name.
+      " Ext Element (External Data Element), descripción y flags quedan 100% intactos tal como los creó el SDK.
+      DATA(lv_chg) = abap_false.
 
-      IF p_tmpf = abap_true AND <lv_tmpf> IS ASSIGNED AND lv_cur_tmp <> lv_new_tech.
+      IF <lv_tmpf> IS ASSIGNED AND lv_cur_tmp <> lv_new_tech.
         <lv_tmpf> = lv_new_tech.
         lv_chg    = abap_true.
       ENDIF.
 
-      IF p_extf = abap_true AND <lv_extf> IS ASSIGNED AND lv_cur_ext <> lv_new_tech.
-        <lv_extf> = lv_new_tech.
-        lv_chg    = abap_true.
-      ELSEIF lv_was_gen = abap_true AND <lv_extf> IS ASSIGNED.
+      IF <lv_extf> IS ASSIGNED AND lv_cur_ext <> lv_new_tech.
         <lv_extf> = lv_new_tech.
         lv_chg    = abap_true.
       ENDIF.
@@ -1784,9 +1310,6 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
         APPEND <ls_db> TO <lt_upd_db>.
         ev_upd_rows = ev_upd_rows + 1.
-        IF lv_was_gen = abap_true.
-          ev_ins_rows = ev_ins_rows + 1.
-        ENDIF.
         IF NOT line_exists( lt_touched[ dsrc_up = lv_dsrc_up ] ).
           INSERT VALUE ty_touched_tab( dsrc_up = lv_dsrc_up ) INTO TABLE lt_touched.
         ENDIF.
@@ -1798,7 +1321,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
     IF <lt_upd_db> IS NOT INITIAL.
       show_progress(
         iv_pct  = 80
-        iv_text = |Guardando { lines( <lt_upd_db> ) } campos en { gs_schema-tab_field }...| ).
+        iv_text = |Copiando nombres técnicos en { lines( <lt_upd_db> ) } columnas de { gs_schema-tab_field }...| ).
 
       MODIFY (gs_schema-tab_field) FROM TABLE <lt_upd_db>.
       IF sy-subrc = 0.
@@ -1838,20 +1361,20 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
     IF lv_pend_flds = 0.
       MESSAGE
-        |No hay columnas pendientes de actualizar en "{ gv_real_trkey }" ({ lv_zero_tabs } tablas sin campos).|
+        |No hay nombres pendientes de copiar en "{ gv_real_trkey }" ({ lv_zero_tabs } tablas aún sin abrir @10@).|
         TYPE 'S'.
       RETURN.
     ENDIF.
 
-    lv_title = |Actualización Masiva - Transfer { gv_real_trkey }|.
+    lv_title = |Copia Masiva de Nombres - { gv_real_trkey }|.
     lv_quest =
-      |Se actualizarán { lv_pend_flds } columnas en { lv_pend_tabs } vistas CDS de { gs_schema-tab_field }. ¿Aplicar ahora?|.
+      |Se copiarán los nombres técnicos SAP en { lv_pend_flds } columnas de { lv_pend_tabs } tablas (sin tocar Ext Element). ¿Aplicar?|.
 
     CALL FUNCTION 'POPUP_TO_CONFIRM'
       EXPORTING
         titlebar              = lv_title
         text_question         = lv_quest
-        text_button_1         = 'Sí, Actualizar'
+        text_button_1         = 'Sí, Copiar Nombres'
         text_button_2         = 'Solo Simular'
         default_button        = '2'
         display_cancel_button = ''
@@ -1869,18 +1392,13 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       IMPORTING
         ev_upd_rows  = DATA(lv_rows)
         ev_upd_tabs  = DATA(lv_tabs)
-        ev_ins_rows  = DATA(lv_ins)
         ev_error_msg = DATA(lv_err) ).
 
     IF lv_err IS NOT INITIAL.
       MESSAGE lv_err TYPE 'I' DISPLAY LIKE 'E'.
-    ELSEIF lv_ins > 0.
-      MESSAGE
-        |¡Listo! { lv_rows } columnas actualizadas ({ lv_ins } generadas nuevas) en { lv_tabs } tablas de { gv_real_trkey }.|
-        TYPE 'S'.
     ELSE.
       MESSAGE
-        |¡Listo! { lv_rows } columnas actualizadas con nombres técnicos en { lv_tabs } tablas de { gv_real_trkey }.|
+        |¡Listo! { lv_rows } columnas actualizadas con nombre técnico en { lv_tabs } tablas (tipos Ext Element intactos).|
         TYPE 'S'.
     ENDIF.
   ENDMETHOD.
@@ -1904,7 +1422,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
     IF ls_sum-total_flds = 0.
       MESSAGE
-        |{ lv_ds_lbl } tiene 0 filas en { gs_schema-tab_field }. Abra Display Field (@10@) o ejecute marcando "Generar filas de CDS".|
+        |{ lv_ds_lbl } aún no tiene filas en { gs_schema-tab_field }. Primero abra @10@ Display Field y guarde en /GOOG/BQTR_SETTINGS.|
         TYPE 'I'.
       RETURN.
     ENDIF.
@@ -1914,15 +1432,15 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    lv_title = |Actualizar Campos de { lv_ds_lbl }|.
+    lv_title = |Copiar Nombres Técnicos en { lv_ds_lbl }|.
     lv_quest =
-      |¿Actualizar las { ls_sum-pend_flds } columnas pendientes de { lv_ds_lbl } (-> { lv_et_lbl }) con nombres técnicos ahora?|.
+      |¿Copiar SAP Field Name en las { ls_sum-pend_flds } columnas de { lv_ds_lbl } (-> { lv_et_lbl }) respetando intacto Ext Element?|.
 
     CALL FUNCTION 'POPUP_TO_CONFIRM'
       EXPORTING
         titlebar              = lv_title
         text_question         = lv_quest
-        text_button_1         = 'Actualizar Tabla'
+        text_button_1         = 'Copiar Nombres'
         text_button_2         = 'Ver Columnas'
         default_button        = '1'
         display_cancel_button = 'X'
@@ -1955,7 +1473,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       go_salv->refresh( ).
     ENDIF.
 
-    MESSAGE |{ lv_ds_lbl }: { lv_rows } columnas actualizadas a nombre técnico OK.| TYPE 'S'.
+    MESSAGE |{ lv_ds_lbl }: { lv_rows } nombres técnicos copiados OK (Ext Element intacto).| TYPE 'S'.
   ENDMETHOD.
 
   METHOD show_table_detail_popup.
@@ -1972,7 +1490,9 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
     DATA(lv_ds_lbl) = any_to_str( lv_key_dsrc ).
     IF lt_sub IS INITIAL.
-      MESSAGE |{ lv_ds_lbl } aún no tiene columnas cargadas en { gs_schema-tab_field }.| TYPE 'I'.
+      MESSAGE
+        |{ lv_ds_lbl } aún no tiene columnas en { gs_schema-tab_field }. Abra @10@ Display Field y guarde en /GOOG/BQTR_SETTINGS.|
+        TYPE 'I'.
       RETURN.
     ENDIF.
 
@@ -1989,18 +1509,23 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
           CATCH cx_salv_data_error.
         ENDTRY.
 
+        IF gs_schema-fld_tmpf IS INITIAL.
+          TRY.
+              lo_cols->get_column( 'CURR_TMPF' )->set_visible( if_salv_c_bool_sap=>false ).
+            CATCH cx_salv_not_found.
+          ENDTRY.
+        ENDIF.
+
         set_col_text( io_cols = lo_cols iv_col = 'DATASOURCE'  iv_s = 'Fuente'    iv_m = 'SAP Datasource'     iv_l = 'SAP Datasource Name' ).
         set_col_text( io_cols = lo_cols iv_col = 'EXT_TABLE'   iv_s = 'Ext.Table' iv_m = 'Ext Table Name'     iv_l = 'Ext Table Name (BigQuery)' ).
-        set_col_text( io_cols = lo_cols iv_col = 'SAP_FIELD'   iv_s = 'SAP Field' iv_m = 'SAP Field Name'     iv_l = 'SAP Field Name (Técnico)' ).
-        set_col_text( io_cols = lo_cols iv_col = 'IS_KEY'      iv_s = 'Clave'     iv_m = '¿Clave?'            iv_l = '¿Campo Clave?' ).
-        set_col_text( io_cols = lo_cols iv_col = 'SAP_TYPE'    iv_s = 'Tipo SAP'  iv_m = 'Tipo Dato SAP'      iv_l = 'Tipo de Dato SAP' ).
-        set_col_text( io_cols = lo_cols iv_col = 'BQ_TYPE'     iv_s = 'Tipo BQ'   iv_m = 'Tipo BigQuery'      iv_l = 'Tipo Dato BigQuery' ).
+        set_col_text( io_cols = lo_cols iv_col = 'SAP_FIELD'   iv_s = 'SAP Field' iv_m = 'SAP Field Name'     iv_l = 'SAP Field Name (Origen)' ).
+        set_col_text( io_cols = lo_cols iv_col = 'EXT_ELEM'    iv_s = 'Ext.Elem.' iv_m = 'Ext Element (Intoc)' iv_l = 'Ext Data Element (No se modifica)' ).
         set_col_text( io_cols = lo_cols iv_col = 'CURR_TMPF'   iv_s = 'Temp.Act.' iv_m = 'Temp Field Actual'  iv_l = 'Temp Field Actual' ).
-        set_col_text( io_cols = lo_cols iv_col = 'CURR_EXTF'   iv_s = 'Ext.Act.'  iv_m = 'Ext Field Actual'   iv_l = 'Ext Field Name Actual' ).
-        set_col_text( io_cols = lo_cols iv_col = 'NEW_TECH'    iv_s = 'NuevoTéc.' iv_m = 'Nuevo Nombre Téc.'  iv_l = 'Nuevo Nombre Técnico BQ' ).
+        set_col_text( io_cols = lo_cols iv_col = 'CURR_EXTF'   iv_s = 'Ext.Act.'  iv_m = 'Ext Field Actual'   iv_l = 'External Field Name Actual' ).
+        set_col_text( io_cols = lo_cols iv_col = 'NEW_TECH'    iv_s = 'NuevoTéc.' iv_m = 'Nuevo Nombre Téc.'  iv_l = 'Nuevo Nombre Técnico a Copiar' ).
         set_col_text( io_cols = lo_cols iv_col = 'DESCRIPTION' iv_s = 'Descrip.'  iv_m = 'Descripción Campo'  iv_l = 'Descripción Campo SAP' ).
         set_col_text( io_cols = lo_cols iv_col = 'ESTADO'      iv_s = 'Estado'    iv_m = 'Estado Columna'     iv_l = 'Estado Columna' ).
-        set_col_text( io_cols = lo_cols iv_col = 'NOTA'        iv_s = 'Detalle'   iv_m = 'Detalle de Cambio'  iv_l = 'Detalle de Cambio' ).
+        set_col_text( io_cols = lo_cols iv_col = 'NOTA'        iv_s = 'Detalle'   iv_m = 'Detalle de Copia'   iv_l = 'Detalle de Copia' ).
 
         DATA(lv_hdr) = CONV lvc_title( |Detalle de Columnas: { lv_ds_lbl } ({ lines( lt_sub ) } campos)| ).
         lo_pop->get_display_settings( )->set_list_header( lv_hdr ).
@@ -2082,20 +1607,24 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    DATA(lv_tmp_lbl) = COND string(
-      WHEN gs_schema-fld_tmpf IS NOT INITIAL THEN gs_schema-fld_tmpf ELSE '(solo UI)' ).
-    DATA(lv_ext_lbl) = COND string(
-      WHEN gs_schema-fld_extf IS NOT INITIAL THEN gs_schema-fld_extf ELSE '(N/A)' ).
+    DATA(lv_tgt_lbl) = COND string(
+      WHEN gs_schema-fld_tmpf IS NOT INITIAL AND gs_schema-fld_extf IS NOT INITIAL
+      THEN |{ gs_schema-fld_tmpf } + { gs_schema-fld_extf }|
+      WHEN gs_schema-fld_extf IS NOT INITIAL
+      THEN |{ gs_schema-fld_extf } (donde se guarda Temp Field)|
+      ELSE gs_schema-fld_tmpf ).
+    DATA(lv_prot_lbl) = COND string(
+      WHEN gs_schema-fld_extelem IS NOT INITIAL THEN gs_schema-fld_extelem ELSE '(N/A)' ).
 
-    lv_h1 = |BigQuery Data Transfer: { gv_real_trkey }|.
+    lv_h1 = |Copia de Nombres Técnicos BigQuery Data Transfer: { gv_real_trkey }|.
     lv_h2 =
-      |Tablas evaluadas: { lv_tot_tabs } ({ lv_pend_tabs } con cambios, { lv_zero_tabs } sin filas)   | &&
-      |Columnas totales: { lv_tot_flds } ({ lv_pend_flds } pendientes, { lv_ok_flds } ya OK)|.
+      |Tablas: { lv_tot_tabs } ({ lv_pend_tabs } por copiar, { lv_zero_tabs } faltan abrir @10@)   | &&
+      |Columnas: { lv_tot_flds } ({ lv_pend_flds } pendientes, { lv_ok_flds } ya OK)|.
     lv_h3 =
-      |Esquema DDIC [{ gs_schema-tab_field }]: Fuente={ gs_schema-fld_dsrc }, | &&
-      |SAP Field={ gs_schema-fld_sapf }, Temp Field={ lv_tmp_lbl }, Ext Field={ lv_ext_lbl }|.
+      |Copia pura [{ gs_schema-tab_field }]: { gs_schema-fld_sapf } -> { lv_tgt_lbl }   | &&
+      |[Columna protegida sin tocar: { lv_prot_lbl }]|.
     lv_h4 =
-      'Atajos Doble Clic: [Fuente SAP] = Ver columnas de esa tabla  |  [Estado / Acción] = Actualizar solo esa tabla en vivo'.
+      'Doble Clic: [Fuente SAP] = Ver columnas  |  [Estado / Acción / Pendientes] = Copiar nombres solo en esa tabla'.
 
     CREATE OBJECT ro_grid.
     ro_grid->create_header_information( row = 1 column = 1 text = lv_h1 tooltip = lv_h1 ).
@@ -2125,11 +1654,11 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
         set_col_text( io_cols = lo_cols iv_col = 'EXT_TABLE'   iv_s = 'Ext.Table'  iv_m = 'Ext Table Name'     iv_l = 'Ext Table Name en BigQuery' ).
         set_col_text( io_cols = lo_cols iv_col = 'TOTAL_FLDS'  iv_s = 'Tot.Cols.'  iv_m = 'Total Columnas'     iv_l = 'Total Columnas en BQTR_FIELD' ).
         set_col_text( io_cols = lo_cols iv_col = 'OK_FLDS'     iv_s = 'Ya Técn.'   iv_m = 'Ya con Nom.Técnico' iv_l = 'Columnas Ya con Nombre Técnico' ).
-        set_col_text( io_cols = lo_cols iv_col = 'PEND_FLDS'   iv_s = 'Pendientes' iv_m = 'Cols. a Actualizar' iv_l = 'Columnas Pendientes de Actualizar' ).
+        set_col_text( io_cols = lo_cols iv_col = 'PEND_FLDS'   iv_s = 'Pendientes' iv_m = 'Cols. por Copiar'   iv_l = 'Columnas Pendientes de Copiar' ).
         set_col_text( io_cols = lo_cols iv_col = 'EXTRA_FLDS'  iv_s = 'Extras SDK' iv_m = 'Campos Extra SDK'   iv_l = 'Campos Extra (recordstamp/operation)' ).
         set_col_text( io_cols = lo_cols iv_col = 'EJEMPLO_CHG' iv_s = 'Ejemplos'   iv_m = 'Ejemplo Antes->Desp' iv_l = 'Ejemplos de Cambio (Antes -> Después)' ).
-        set_col_text( io_cols = lo_cols iv_col = 'ESTADO'      iv_s = 'Estado'     iv_m = 'Estado Tabla'       iv_l = 'Estado Tabla (Doble clic=Aplicar)' ).
-        set_col_text( io_cols = lo_cols iv_col = 'ACCION'      iv_s = 'Acción'     iv_m = 'Acción / Resultado' iv_l = 'Acción Disponible (Doble clic=Aplicar)' ).
+        set_col_text( io_cols = lo_cols iv_col = 'ESTADO'      iv_s = 'Estado'     iv_m = 'Estado Tabla'       iv_l = 'Estado Tabla (Doble clic=Copiar)' ).
+        set_col_text( io_cols = lo_cols iv_col = 'ACCION'      iv_s = 'Acción'     iv_m = 'Acción / Resultado' iv_l = 'Acción Disponible (Doble clic=Copiar)' ).
 
         DATA(lo_events) = go_salv->get_event( ).
         SET HANDLER on_double_click FOR lo_events.
@@ -2142,7 +1671,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
   METHOD display_detail_alv.
     IF gt_detail_vw IS INITIAL.
-      MESSAGE 'No hay columnas que mostrar con el filtro actual (ej. todas están ya en nombre técnico).'
+      MESSAGE 'No hay columnas pendientes con el filtro actual; se muestra la vista resumen.'
         TYPE 'S'.
       display_summary_alv( ).
       RETURN.
@@ -2164,18 +1693,23 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
           CATCH cx_salv_data_error.
         ENDTRY.
 
-        set_col_text( io_cols = lo_cols iv_col = 'DATASOURCE'  iv_s = 'Fuente SAP' iv_m = 'SAP Datasource'    iv_l = 'SAP Datasource Name' ).
-        set_col_text( io_cols = lo_cols iv_col = 'EXT_TABLE'   iv_s = 'Ext.Table'  iv_m = 'Ext Table Name'    iv_l = 'Ext Table Name en BigQuery' ).
-        set_col_text( io_cols = lo_cols iv_col = 'SAP_FIELD'   iv_s = 'SAP Field'  iv_m = 'SAP Field Name'    iv_l = 'SAP Field Name (Original)' ).
-        set_col_text( io_cols = lo_cols iv_col = 'IS_KEY'      iv_s = 'Clave'      iv_m = '¿Clave?'           iv_l = '¿Campo Clave?' ).
-        set_col_text( io_cols = lo_cols iv_col = 'SAP_TYPE'    iv_s = 'Tipo SAP'   iv_m = 'Tipo Dato SAP'     iv_l = 'Tipo de Dato SAP' ).
-        set_col_text( io_cols = lo_cols iv_col = 'BQ_TYPE'     iv_s = 'Tipo BQ'    iv_m = 'Tipo BigQuery'     iv_l = 'Tipo Dato BigQuery' ).
-        set_col_text( io_cols = lo_cols iv_col = 'CURR_TMPF'   iv_s = 'Temp.Act.'  iv_m = 'Temp Field Actual' iv_l = 'Temp Field Actual' ).
-        set_col_text( io_cols = lo_cols iv_col = 'CURR_EXTF'   iv_s = 'Ext.Act.'   iv_m = 'Ext Field Actual'  iv_l = 'Ext Field Name Actual' ).
-        set_col_text( io_cols = lo_cols iv_col = 'NEW_TECH'    iv_s = 'NuevoTéc.'  iv_m = 'Nuevo Nombre Téc.' iv_l = 'Nuevo Nombre Técnico BQ' ).
-        set_col_text( io_cols = lo_cols iv_col = 'DESCRIPTION' iv_s = 'Descrip.'   iv_m = 'Descripción SAP'   iv_l = 'Descripción Campo SAP' ).
-        set_col_text( io_cols = lo_cols iv_col = 'ESTADO'      iv_s = 'Estado'     iv_m = 'Estado Columna'    iv_l = 'Estado (Doble clic=Aplicar Tabla)' ).
-        set_col_text( io_cols = lo_cols iv_col = 'NOTA'        iv_s = 'Detalle'    iv_m = 'Detalle de Cambio' iv_l = 'Detalle de Cambio' ).
+        IF gs_schema-fld_tmpf IS INITIAL.
+          TRY.
+              lo_cols->get_column( 'CURR_TMPF' )->set_visible( if_salv_c_bool_sap=>false ).
+            CATCH cx_salv_not_found.
+          ENDTRY.
+        ENDIF.
+
+        set_col_text( io_cols = lo_cols iv_col = 'DATASOURCE'  iv_s = 'Fuente SAP' iv_m = 'SAP Datasource'     iv_l = 'SAP Datasource Name' ).
+        set_col_text( io_cols = lo_cols iv_col = 'EXT_TABLE'   iv_s = 'Ext.Table'  iv_m = 'Ext Table Name'     iv_l = 'Ext Table Name en BigQuery' ).
+        set_col_text( io_cols = lo_cols iv_col = 'SAP_FIELD'   iv_s = 'SAP Field'  iv_m = 'SAP Field Name'     iv_l = 'SAP Field Name (Origen)' ).
+        set_col_text( io_cols = lo_cols iv_col = 'EXT_ELEM'    iv_s = 'Ext.Elem.'  iv_m = 'Ext Element (Intoc)' iv_l = 'Ext Data Element (No se modifica)' ).
+        set_col_text( io_cols = lo_cols iv_col = 'CURR_TMPF'   iv_s = 'Temp.Act.'  iv_m = 'Temp Field Actual'  iv_l = 'Temp Field Actual' ).
+        set_col_text( io_cols = lo_cols iv_col = 'CURR_EXTF'   iv_s = 'Ext.Act.'   iv_m = 'Ext Field Actual'   iv_l = 'External Field Name Actual' ).
+        set_col_text( io_cols = lo_cols iv_col = 'NEW_TECH'    iv_s = 'NuevoTéc.'  iv_m = 'Nuevo Nombre Téc.'  iv_l = 'Nuevo Nombre Técnico a Copiar' ).
+        set_col_text( io_cols = lo_cols iv_col = 'DESCRIPTION' iv_s = 'Descrip.'   iv_m = 'Descripción SAP'    iv_l = 'Descripción Campo SAP' ).
+        set_col_text( io_cols = lo_cols iv_col = 'ESTADO'      iv_s = 'Estado'     iv_m = 'Estado Columna'     iv_l = 'Estado (Doble clic=Copiar Tabla)' ).
+        set_col_text( io_cols = lo_cols iv_col = 'NOTA'        iv_s = 'Detalle'    iv_m = 'Detalle de Copia'   iv_l = 'Detalle de Copia' ).
 
         DATA(lo_events) = go_salv->get_event( ).
         SET HANDLER on_double_click FOR lo_events.
@@ -2191,7 +1725,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
     show_progress(
       iv_pct  = 15
-      iv_text = 'Inspeccionando diccionario DDIC de /GOOG/BQTR*...' ).
+      iv_text = 'Inspeccionando columnas de /GOOG/BQTR_FIELD...' ).
 
     resolve_schema(
       EXPORTING iv_tmst      = p_tmst
@@ -2207,7 +1741,7 @@ CLASS lcl_bqtr_sync IMPLEMENTATION.
 
     show_progress(
       iv_pct  = 45
-      iv_text = |Leyendo tablas y columnas del Data Transfer { p_trkey }...| ).
+      iv_text = |Leyendo campos ya generados del Data Transfer { p_trkey }...| ).
 
     load_transfer_data( IMPORTING ev_error_msg = lv_err ).
     IF lv_err IS NOT INITIAL.
@@ -2233,23 +1767,21 @@ ENDCLASS.
 *----------------------------------------------------------------------*
 INITIALIZATION.
   txt_b1  = '1. Selección del BigQuery Data Transfer (/GOOG/BQTR_SETTINGS)'.
-  c_tip1  = 'Use F4 en Data Transfer; S_DSRC vacío procesa las ~150 vistas del transfer.'.
+  c_tip1  = 'Primero abra @10@ y guarde cada tabla en BQTR_SETTINGS; luego corra esto.'.
   c_trkey = 'Data Transfer (Mass Tr.Key):'.
 
-  txt_b2  = '2. Reglas de Copia de Nombres Técnicos (SAP Field -> Temp / Ext Field)'.
-  c_tmpf  = 'Copiar SAP Field Name hacia columna Temp Field'.
-  c_extf  = 'Copiar SAP Field Name hacia columna Ext Field Name (destino BigQuery)'.
-  c_lower = 'Formatear en minúsculas y caracteres válidos BigQuery (ej. date_from)'.
-  c_gen   = 'Si una vista de BQTR_TABLE tiene 0 filas en BQTR_FIELD, generarlas de CDS'.
+  txt_b2  = '2. Regla de Copia Simple (SOLO copia nombre; NO toca Ext Data Element)'.
+  c_tip2  = 'Copia SAP Field Name -> External/Temp Field Name dejando intactos los tipos.'.
+  c_lower = 'Formatear en minúsculas válidas de BigQuery (ej. DATE_FROM -> date_from)'.
 
-  txt_b3  = '3. Modo de Visualización ALV (Exportable a Excel)'.
-  c_res   = 'Vista Resumen (1 fila por CDS View: conteos + doble clic interactivo)'.
-  c_det   = 'Vista Detallada (1 fila por columna: Temp/Ext actual vs Nuevo técnico)'.
-  c_onlyc = 'En Vista Detallada, mostrar solo columnas pendientes de cambio'.
+  txt_b3  = '3. Modo de Visualización ALV'.
+  c_res   = 'Vista Resumen (1 fila por tabla: avisa si falta abrir @10@ + doble clic)'.
+  c_det   = 'Vista Detallada (1 fila por columna: muestra Ext Element sin tocarlo)'.
+  c_onlyc = 'En Vista Detallada, mostrar solo columnas pendientes de copiar'.
 
   txt_b4  = '4. Modo de Ejecución'.
-  c_read  = 'Solo Simulación / Lectura (Previsualizar cambios sin modificar BD)'.
-  c_apply = 'Actualizar Masivamente el Data Transfer en /GOOG/BQTR_FIELD'.
+  c_read  = 'Simulación / Selección por Tabla (doble clic en una tabla para copiar)'.
+  c_apply = 'Copiar Masivamente Nombres Técnicos en las tablas ya inicializadas'.
 
   txt_b5  = '5. Tablas Técnicas del SDK (Auto-detectadas)'.
   c_tmst  = 'Tabla Cabecera Transfer:'.
